@@ -1,35 +1,71 @@
 import os
 import json
 import subprocess
-from fastapi import FastAPI
+from pathlib import Path
+from typing import Literal
+import shutil
+import random
+import chess
+import selfplay
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from google import genai
 
 import database
 
 load_dotenv()
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+api_key = os.getenv("GEMINI_API_KEY")
+client = genai.Client(api_key=api_key) if api_key else None
 database.init_db()
 
 app = FastAPI()
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=["null", "http://localhost:8000", "http://127.0.0.1:8000"], allow_methods=["*"], allow_headers=["*"])
 
 BASE_DIR = os.path.dirname(__file__)
 ENGINE_DIR = os.path.join(BASE_DIR, "engine")
-EXE_PATH = os.path.join(ENGINE_DIR, "chess_bridge.exe")
+bridge_name = "chess_bridge.exe" if os.name == "nt" else "chess_bridge"
+EXE_PATH = os.getenv("SHARPY_BRIDGE", os.path.join(ENGINE_DIR, "build", bridge_name))
+policy = selfplay.load(os.getenv("SHARPY_POLICY", Path(BASE_DIR) / "selfplay.json"))
 
 
-class AnalyzeRequest(BaseModel):
-    moves: list[str]                 # full UCI move list played so far, e.g. ["e2e4","e7e5"]
-    time_spent_seconds: float = 0.0  # how long the player spent on the LAST move
+@app.get("/")
+def board_page():
+    return FileResponse(Path(BASE_DIR) / "frontend" / "index.html")
 
 
-class EndgameRequest(BaseModel):
-    moves: list[str]
+class GameRequest(BaseModel):
     player_id: int = 1
-    result: float | None = None      # 1.0 win / 0.5 draw / 0.0 loss, from the player's side. Omit to skip Elo update.
+    opponent: Literal["stockfish", "selfplay"] = "stockfish"
+    played_elo: int | None = Field(default=None, ge=100, le=4000)
+    start_fen: str = chess.STARTING_FEN
+    moves: list[str] = Field(min_length=1)
+
+    def replay(self):
+        try:
+            board = chess.Board(self.start_fen)
+            if not board.is_valid():
+                raise ValueError("Invalid initial board")
+            for move in self.moves:
+                if chess.Move.from_uci(move) not in board.legal_moves:
+                    raise ValueError(f"Illegal move {move}")
+                board.push_uci(move)
+            return board
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+class AnalyzeRequest(GameRequest):
+    time_spent_seconds: float = -1.0  # how long the player spent on the LAST move
+
+
+class EndgameRequest(GameRequest):
+    focus_game_id: int | None = None
+    session_id: str | None = Field(default=None, max_length=100)
+    times: list[float | None] = Field(default_factory=list)
+    result: Literal[0.0, 0.5, 1.0] | None = None      # 1.0 win / 0.5 draw / 0.0 loss, from the player's side. Omit to skip Elo update.
 
 
 class ChatRequest(BaseModel):
@@ -54,6 +90,8 @@ def is_quota_error(exc: Exception) -> bool:
 
 def call_gemini(prompt: str) -> tuple[str | None, str]:
     """Returns (note, source). source is 'gemini', 'quota_exceeded', or 'error'."""
+    if client is None:
+        return None, "disabled"
     try:
         response = client.models.generate_content(
             model="gemini-2.5-flash", contents=prompt
@@ -67,14 +105,25 @@ def call_gemini(prompt: str) -> tuple[str | None, str]:
         return None, "error"
 
 
-def run_engine(args: list[str]) -> dict:
+def run_engine(args: list[str], data: GameRequest, elo=1320) -> dict:
     """Runs chess_bridge.exe with the given args (cwd = engine/, so the
     binary's relative 'stockfish.exe' path resolves), parses the JSON
     it prints to stdout, and returns it as a dict."""
-    result = subprocess.run(
-        [EXE_PATH] + args,
-        capture_output=True, text=True, universal_newlines=True, cwd=ENGINE_DIR,
-    )
+    stockfish = os.getenv("STOCKFISH_PATH") or shutil.which("stockfish") or (
+        os.path.join(ENGINE_DIR, "stockfish.exe") if os.name == "nt" else "/usr/games/stockfish")
+    env = dict(os.environ, STOCKFISH_PATH=stockfish, SHARPY_START_FEN=chess.Board(data.start_fen).fen(),
+               SHARPY_ELO=str(int(elo)))
+    if isinstance(data, EndgameRequest):
+        env["SHARPY_TIMES"] = ",".join(str(t if t is not None else -1) for t in data.times[:len(data.moves)])
+    if data.opponent == "selfplay":
+        env["SHARPY_SKIP_REPLY"] = "1"
+    try:
+        result = subprocess.run([EXE_PATH, *args], capture_output=True, text=True,
+                                cwd=ENGINE_DIR, env=env, timeout=300 if args[0] == "--endgame" else 30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"success": False, "error": str(exc)}
+    if result.returncode:
+        return {"success": False, "error": result.stderr.strip()[-500:] or "bridge_failed"}
     if result.stderr:
         print(f"[engine stderr]\n{result.stderr}")
 
@@ -109,23 +158,25 @@ ENDGAME_FIELDS = [
 
 
 @app.post("/analyze")
-async def analyze(data: AnalyzeRequest):
+def analyze(data: AnalyzeRequest):
     """FAST PATH - called after every move the player makes. Analyzes ONLY
     that last move and gets the engine's reply move in the same call."""
+    board = data.replay()
     moves = data.moves
     print(f"\nAnalyzing move {len(moves)}: {moves[-1] if moves else '(none)'}")
 
     # main.cpp's fast path signature is: <time_spent_seconds> <move1> ... <moveN>
     # time_spent_seconds MUST come first or the C++ side misparses the move list.
     args = [str(data.time_spent_seconds)] + moves
-    report = run_engine(args)
+    config = database.get_player_dashboard(data.player_id)["engine_config"] or {}
+    report = run_engine(args, data, data.played_elo or config.get("uci_elo", 1320))
 
     if not report.get("success"):
         return {
             "success": False,
             "quality": "Error",
             "cp_loss": 0,
-            "ai_note": "Engine communication failed - check the backend terminal for details.",
+            "ai_note": "Engine communication failed: " + report.get("error", "unknown error"),
             "best_alternative": "-",
             "engine_move": None,
         }
@@ -144,6 +195,16 @@ async def analyze(data: AnalyzeRequest):
             "engine_move": None,
         }
 
+    if board.is_game_over():
+        report["engine_move"] = None
+    elif data.opponent == "selfplay":
+        report["engine_move"] = selfplay.sample(board, policy, random)[0].uci()
+    elif report["engine_move"] not in {m.uci() for m in board.legal_moves}:
+        return {"success": False, "ai_note": "Engine returned no legal reply."}
+
+    last_move = board.pop()
+    last_san = board.san(last_move)
+
     # IMPORTANT: we deliberately do NOT call Gemini here. That call can take
     # a few seconds (or hit the daily quota), and this endpoint needs to
     # return fast so the board/eval-bar/analysis panel update instantly and
@@ -153,7 +214,7 @@ async def analyze(data: AnalyzeRequest):
     return {
         "success": True,
         "move_number": report["move_number"],
-        "san": report["san"],
+        "san": last_san,
         "quality": report["quality"],
         "color": report["color"],
         "cp_loss": report["cp_loss"],
@@ -166,12 +227,13 @@ async def analyze(data: AnalyzeRequest):
         "coaching_prompt": report["coaching_prompt"],
         "fallback_note": report["fallback_note"],
         "engine_move": report["engine_move"],
+        "played_elo": report.get("played_elo") or None,
         "total_moves": len(moves),
     }
 
 
 @app.post("/coach-note")
-async def coach_note(data: CoachNoteRequest):
+def coach_note(data: CoachNoteRequest):
     """Called right after /analyze resolves. Does the (slow / quota-limited)
     Gemini call and returns just the coaching note, so it never blocks the
     board update or the engine's reply move."""
@@ -182,18 +244,20 @@ async def coach_note(data: CoachNoteRequest):
 
 
 @app.post("/endgame")
-async def endgame(data: EndgameRequest):
+def endgame(data: EndgameRequest):
     """SLOW PATH - call ONCE when a game ends. Runs full-game analysis,
     updates personalization (Module 5), persists everything to the
     database (Module 6), and returns the new sliders/Elo/homework."""
-    database.get_or_create_player(data.player_id)
-    p_old, counts = database.get_profile(data.player_id)
+    data.replay()
+    version, p_old, counts, cached = database.training_state(data.player_id, data.session_id)
+    if cached:
+        return cached
 
     p_old_csv = ",".join(str(v) for v in p_old)
     counts_csv = ",".join(str(v) for v in counts)
 
     args = ["--endgame", p_old_csv, counts_csv] + data.moves
-    report = run_engine(args)
+    report = run_engine(args, data)
 
     if not report.get("success", True):
         return {"success": False, "error": report.get("error", "engine_failed")}
@@ -205,62 +269,36 @@ async def endgame(data: EndgameRequest):
               f"homework_motifs/etc. that older builds don't emit.")
         return {"success": False, "error": f"missing_fields:{missing}"}
 
-    database.save_profile(data.player_id, report["new_profile"], report["updated_counts"])
-    database.save_study_plan(data.player_id, report["homework_motifs"])
-    database.save_engine_state(data.player_id, report["sliders"], report["engine_config"])
-
-    new_elo = None
-    if data.result is not None:
-        player = database.get_or_create_player(data.player_id)
-        engine_elo = float(report["engine_config"]["uci_elo"])
-        new_elo = database.compute_elo(player["elo"], data.result, engine_elo=engine_elo)
-        database.update_elo(data.player_id, new_elo)
-
-    database.save_game_record(
-        player_id=data.player_id,
-        moves=data.moves,
-        x_vec=report["motif_vector"],
-        accuracy_pct=report["accuracy_pct"],
-        acpl=report["acpl"],
-        phase_acpl=report["phase_acpl"],
-        elo_after=new_elo,
-        moves_detail=report.get("moves"),
-    )
-
-    return {
-        "success": True,
-        "accuracy_pct": report["accuracy_pct"],
-        "acpl": report["acpl"],
-        "blunders": report["blunders"],
-        "mistakes": report["mistakes"],
-        "inaccuracies": report["inaccuracies"],
-        "phase_acpl": report["phase_acpl"],
-        "sliders": report["sliders"],
-        "engine_config": report["engine_config"],
-        "homework_motifs": report["homework_motifs"],
-        "elo": new_elo,
-    }
+    review_board = chess.Board(data.start_fen)
+    for uci, detail in zip(data.moves, report.get("moves", [])):
+        move = chess.Move.from_uci(uci)
+        detail["san"] = review_board.san(move)
+        review_board.push(move)
+    response = database.finish_game(data, report, version)
+    if response is None:
+        return {"success": False, "error": "Player history changed during analysis. Retry this game."}
+    return response
 
 
 @app.get("/profile/{player_id}")
-async def profile(player_id: int):
+def profile(player_id: int):
     database.get_or_create_player(player_id)
     return database.get_player_dashboard(player_id)
 
 @app.get("/games/{player_id}")
-async def games_list(player_id: int):
+def games_list(player_id: int):
     return {"games": database.list_games(player_id)}
 
 
 @app.get("/game/{game_id}")
-async def game_detail(game_id: int):
+def game_detail(game_id: int):
     game = database.get_game(game_id)
     if game is None:
         return {"success": False, "error": "not_found"}
     return {"success": True, "game": game}
 
 @app.post("/chat")
-async def chat(request: ChatRequest):
+def chat(request: ChatRequest):
     prompt = (
         "You are a friendly chess coach chatting live with a student during a game. "
         f"Current board FEN: {request.fen}. Keep answers short (1-3 sentences) and "
@@ -284,4 +322,4 @@ async def chat(request: ChatRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)

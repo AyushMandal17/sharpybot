@@ -20,8 +20,14 @@
 #include <vector>
 #include <string>
 #include <sstream>
+#include <cstdlib>
+#include <algorithm>
+#include <stdexcept>
 
 #ifdef _WIN32
+    #ifndef NOMINMAX
+    #define NOMINMAX
+    #endif
     #include <windows.h>
 #else
     #include <unistd.h>
@@ -43,6 +49,12 @@ private:
 
     bool running;
     int analysis_depth;
+    int min_elo = 1320, max_elo = 3190;
+    bool starts_black = false;
+    int first_move = 1;
+
+    bool whiteAt(int ply) const { return (ply % 2 == 0) != starts_black; }
+    int numberAt(int ply) const { return first_move + (ply + int(starts_black)) / 2; }
 
     // ---------------------------------------------------------------
     // Low-level pipe I/O
@@ -68,8 +80,9 @@ private:
 
         while (true) {
             line = "";
+            ch = 0;
 #ifdef _WIN32
-            DWORD bytesRead;
+            DWORD bytesRead = 0;
             while (ReadFile(hChildStdoutRead, &ch, 1, &bytesRead, NULL) && bytesRead > 0) {
                 if (ch == '\n') break;
                 if (ch != '\r') line += ch;
@@ -79,6 +92,11 @@ private:
                 if (ch == '\n') break;
                 line += ch;
             }
+#endif
+#ifdef _WIN32
+            if (bytesRead == 0 && line.empty()) throw std::runtime_error("UCI engine closed its output");
+#else
+            if (ch != '\n' && line.empty()) throw std::runtime_error("UCI engine closed its output");
 #endif
             result += line + "\n";
             if (line.find(marker) != std::string::npos) break;
@@ -130,8 +148,7 @@ private:
         std::string line;
         while (std::getline(stream, line)) {
             if (line.find("info depth") != std::string::npos &&
-                line.find("score") != std::string::npos &&
-                line.find(" pv ") != std::string::npos) {
+                line.find("score") != std::string::npos) {
                 last = line;
             }
         }
@@ -144,13 +161,15 @@ private:
 
     struct EvalResult {
         int score_cp;        // centipawn score from current side's perspective
+        std::string best_move;
         std::string best_pv; // e.g. "e2e4 e7e5 g1f3"
     };
 
     // Sends a position to Stockfish and gets back the eval + best line.
     // movesSoFar: list of UCI moves already played, e.g. {"e2e4","e7e5"}
     EvalResult evaluate(const std::vector<std::string>& movesSoFar) {
-        std::string posCmd = "position startpos";
+        const char* fen = std::getenv("SHARPY_START_FEN");
+        std::string posCmd = fen ? std::string("position fen ") + fen : "position startpos";
         if (!movesSoFar.empty()) {
             posCmd += " moves";
             for (const std::string& m : movesSoFar) posCmd += " " + m;
@@ -162,6 +181,9 @@ private:
         std::string lastInfo = getLastInfoLine(output);
 
         EvalResult result;
+        std::istringstream best(output.substr(output.rfind("bestmove")));
+        std::string tag;
+        best >> tag >> result.best_move;
         result.score_cp = parseScore(lastInfo);
         result.best_pv  = parsePV(lastInfo);
         return result;
@@ -243,6 +265,13 @@ public:
     //            if it's on your PATH
     //   Linux:   "/usr/games/stockfish"
     StockfishBridge(const std::string& stockfishPath = "./engine/engine.exe", int depth = 12) {
+        if (const char* fen = std::getenv("SHARPY_START_FEN")) {
+            std::istringstream fields(fen);
+            std::string placement, turn, castling, ep;
+            int clock;
+            fields >> placement >> turn >> castling >> ep >> clock >> first_move;
+            starts_black = turn == "b";
+        }
         analysis_depth = depth;
         running = false;
 
@@ -270,7 +299,7 @@ public:
         ZeroMemory(&procInfo, sizeof(procInfo));
 
         std::string cmd = stockfishPath;
-        BOOL ok = CreateProcessA(NULL, &cmd[0], NULL, NULL, TRUE,
+        BOOL ok = CreateProcessA(stockfishPath.c_str(), &cmd[0], NULL, NULL, TRUE,
                                   CREATE_NO_WINDOW, NULL, NULL, &si, &procInfo);
 
         CloseHandle(hChildStdinRead);
@@ -290,7 +319,7 @@ public:
             dup2(pipe_from_sf[1], STDOUT_FILENO);
             close(pipe_to_sf[1]);
             close(pipe_from_sf[0]);
-            execl(stockfishPath.c_str(), stockfishPath.c_str(), nullptr);
+            execlp(stockfishPath.c_str(), stockfishPath.c_str(), nullptr);
             exit(1);
         }
         close(pipe_to_sf[0]);
@@ -299,7 +328,17 @@ public:
 
         // Handshake: wait for "uciok" then "readyok"
         sendCommand("uci");
-        readUntil("uciok");
+        std::istringstream options(readUntil("uciok"));
+        std::string option;
+        while (std::getline(options, option)) {
+            if (option.rfind("option name UCI_Elo type spin ", 0) != 0) continue;
+            std::istringstream fields(option);
+            std::string key;
+            while (fields >> key) {
+                if (key == "min") fields >> min_elo;
+                else if (key == "max") fields >> max_elo;
+            }
+        }
         sendCommand("isready");
         readUntil("readyok");
 
@@ -326,14 +365,15 @@ public:
 
     // Applies the personalization settings to Stockfish before the
     // NEXT game. Call this after runUpdate() gives you the EngineConfig.
-    void applyPersonalization(const EngineConfig& config) {
-        if (!running) return;
-        sendCommand("setoption name Skill Level value " + std::to_string(config.skill_level));
+    int applyPersonalization(const EngineConfig& config) {
+        int elo = std::clamp(config.uci_elo, min_elo, max_elo);
+
         sendCommand("setoption name UCI_LimitStrength value true");
-        sendCommand("setoption name UCI_Elo value " + std::to_string(config.uci_elo));
-        sendCommand("setoption name Contempt value " + std::to_string(config.contempt));
+        sendCommand("setoption name UCI_Elo value " + std::to_string(elo));
+
         sendCommand("isready");
         readUntil("readyok");
+        return elo;
     }
 
     // ---------------------------------------------------------------
@@ -347,13 +387,12 @@ public:
         if (!running || uciMoves.empty()) return records;
 
         std::vector<std::string> playedSoFar;
+        EvalResult before = evaluate(playedSoFar);
 
         for (int i = 0; i < (int)uciMoves.size(); i++) {
-            bool whiteToMove  = (i % 2 == 0);
-            int fullMoveNum   = (i / 2) + 1;
+            bool whiteToMove  = whiteAt(i);
+            int fullMoveNum   = numberAt(i);
 
-            // Get eval BEFORE this move
-            EvalResult before = evaluate(playedSoFar);
 
             // Stockfish always reports from the perspective of the side
             // to move. We store as "from active player's perspective" so
@@ -390,7 +429,7 @@ public:
             rec.eval_before_cp     = evalBefore;
             rec.eval_after_cp      = evalAfter;
             rec.engine_best_pv     = before.best_pv;
-            rec.time_spent_seconds = 0.0;
+            rec.time_spent_seconds = -1.0;
             rec.phase              = phase;
             rec.left_piece_hanging   = isHanging;
             rec.missed_fork_available = isFork;
@@ -399,6 +438,7 @@ public:
             rec.missed_pin_or_skewer  = isPinSkewer;
 
             records.push_back(rec);
+            before = after;
         }
 
         return records;
@@ -419,8 +459,8 @@ public:
 
         std::vector<std::string> beforeMoves(allMoves.begin(), allMoves.end() - 1);
         int moveIndex   = (int)allMoves.size() - 1;
-        bool whiteToMove = (moveIndex % 2 == 0);
-        int fullMoveNum  = (moveIndex / 2) + 1;
+        bool whiteToMove = whiteAt(moveIndex);
+        int fullMoveNum  = numberAt(moveIndex);
 
         EvalResult before = evaluate(beforeMoves);
         int evalBefore = before.score_cp;
@@ -461,9 +501,7 @@ public:
     std::string getBestMove(const std::vector<std::string>& playedMoves) {
         if (!running) return "";
         EvalResult result = evaluate(playedMoves);
-        if (result.best_pv.empty()) return "";
-        size_t sp = result.best_pv.find(' ');
-        return (sp == std::string::npos) ? result.best_pv : result.best_pv.substr(0, sp);
+        return result.best_move;
     }
 };
 

@@ -73,7 +73,7 @@ void runFastPath(double timeSpentSeconds, const std::vector<std::string>& gameMo
     }
 
     std::cerr << "Starting Stockfish...\n";
-    StockfishBridge stockfish("stockfish.exe", 12);
+    StockfishBridge stockfish(std::getenv("STOCKFISH_PATH") ? std::getenv("STOCKFISH_PATH") : "stockfish.exe", 12);
     if (!stockfish.isRunning()) {
         std::cerr << "ERROR: Could not start Stockfish. Check the path.\n";
         std::cout << "{\"success\": false, \"error\": \"engine_start_failed\"}\n";
@@ -89,12 +89,21 @@ void runFastPath(double timeSpentSeconds, const std::vector<std::string>& gameMo
 
     // Ask the engine what it wants to play next - this becomes the bot's
     // reply move that the frontend animates onto the board.
-    std::string engineMove = stockfish.getBestMove(gameMoves);
+    std::string engineMove;
+    int playedElo = 0;
+    if (!std::getenv("SHARPY_SKIP_REPLY")) {
+        EngineConfig config{};
+        config.uci_elo = std::stoi(std::getenv("SHARPY_ELO") ? std::getenv("SHARPY_ELO") : "1320");
+        playedElo = stockfish.applyPersonalization(config);
+        engineMove = stockfish.getBestMove(gameMoves);
+    }
 
     std::cerr << "Move " << raw.move_number << " (" << raw.san << ") classified, "
               << "cp_loss=" << cm.centipawn_loss << ". Engine replies: " << engineMove << "\n";
 
-    std::cout << buildMoveAnalysisJson(cm, engineMove) << "\n";
+    std::string report = buildMoveAnalysisJson(cm, engineMove);
+    report.pop_back();
+    std::cout << report << ",\"played_elo\":" << playedElo << "}\n";
 }
 
 void runEndgamePath(const std::vector<std::string>& gameMoves,
@@ -106,13 +115,21 @@ void runEndgamePath(const std::vector<std::string>& gameMoves,
     }
 
     std::cerr << "Starting Stockfish for end-of-game analysis...\n";
-    StockfishBridge stockfish("stockfish.exe", 12);
+    StockfishBridge stockfish(std::getenv("STOCKFISH_PATH") ? std::getenv("STOCKFISH_PATH") : "stockfish.exe", 12);
     if (!stockfish.isRunning()) {
         std::cout << "{\"success\": false, \"error\": \"engine_start_failed\"}\n";
         return;
     }
 
     std::vector<RawMoveRecord> rawMoves = stockfish.analyzeGame(gameMoves);
+    if (const char* times = std::getenv("SHARPY_TIMES")) {
+        std::istringstream input(times);
+        std::string token;
+        for (auto& move : rawMoves) {
+            if (!std::getline(input, token, ',')) break;
+            move.time_spent_seconds = std::stod(token);
+        }
+    }
     GameAnalyst analyst;
     GameReport report = analyst.analyzeGame(rawMoves);
 

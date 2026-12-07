@@ -11,7 +11,7 @@
 
 <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
 <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-<script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script crossorigin src="https://unpkg.com/@babel/standalone@7.26.10/babel.min.js"></script>
 <script>
 /* chess.js v0.10.3 (jhlywa, BSD license), embedded directly.
    Newer chess.js releases (including CDN builds tagged 0.13.x) were
@@ -2003,9 +2003,10 @@ if (typeof define !== 'undefined')
 <script type="text/babel">
 const { useState, useEffect, useRef, useMemo, useCallback } = React;
 
-const API_BASE = "http://localhost:8000";
+const API_BASE = location.protocol === "file:" ? "http://localhost:8000" : location.origin;
 const FILES = ['a','b','c','d','e','f','g','h'];
-const PLAYER_ID = 1; // single-player demo; extend later for multiple accounts
+const requestedPlayer = Number(new URLSearchParams(location.search).get('player'));
+const PLAYER_ID = Number.isSafeInteger(requestedPlayer) && requestedPlayer > 0 ? requestedPlayer : 1;
 
 const PIECE_GLYPH = {
   wK:'\u2654', wQ:'\u2655', wR:'\u2656', wB:'\u2657', wN:'\u2658', wP:'\u2659',
@@ -2159,6 +2160,13 @@ function ResultBadge({result}){
 
 function App(){
   const gameRef = useRef(new Chess());
+  const startFen = useRef(gameRef.current.fen());
+  const sessionId = useRef(null);
+  if (!sessionId.current) sessionId.current = crypto.randomUUID();
+  const timings = useRef([]);
+  const activeFocus = useRef(null);
+  const playedElo = useRef(null);
+  const [opponent, setOpponent] = useState('stockfish');
   const [pieces, setPieces] = useState(initialPieces());
   const [selected, setSelected] = useState(null);
   const [legalTargets, setLegalTargets] = useState([]);
@@ -2222,7 +2230,7 @@ function App(){
   const reviewPieces = useMemo(()=>{
     if(!reviewGame || !Array.isArray(reviewGame.moves)) return null;
     try {
-      const scratch = new Chess();
+      const scratch = new Chess(reviewGame.start_fen || undefined);
       const upto = reviewIndex===null ? reviewGame.moves.length-1 : reviewIndex;     
       for(let i=0;i<=upto;i++){
         const u = reviewGame.moves[i];
@@ -2236,6 +2244,7 @@ function App(){
       return boardFromChessJs(new Chess()); // fall back to starting position instead of crashing
     }
   }, [reviewGame, reviewIndex]);
+  const practiceFocus = history.length ? activeFocus.current : (startFen.current === new Chess().fen() && engineState?.practice_focus);
   const displayPieces = reviewGame ? (reviewPieces || []) : pieces;
 
   function legalTargetsFor(square){
@@ -2267,12 +2276,14 @@ function App(){
   }
 
   function callAnalyze(movesList, timeSpent){
+    const session = sessionId.current;
     setLastError(null);   // clear any stale banner from a previous move the instant a new one starts
     setEngineThinking(true);
     fetch(API_BASE+'/analyze', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({moves: movesList, time_spent_seconds: timeSpent})
+      body: JSON.stringify({moves: movesList, time_spent_seconds: timeSpent, player_id: PLAYER_ID, opponent, played_elo: playedElo.current, start_fen: startFen.current})
     }).then(r=>r.json()).then(data=>{
+      if(session !== sessionId.current) return;
       if(!data.success){
         console.error('[/analyze] backend returned failure:', data);
         setLastError(data.ai_note || 'The engine reported a failure - check the backend terminal.');
@@ -2280,6 +2291,7 @@ function App(){
         return;
       }
       setLastError(null);
+      playedElo.current = data.played_elo;
       // eval bar always shown from White's perspective
       let whiteCp = data.mover_is_white ? data.eval_cp : -data.eval_cp;
       setEvalMate(Math.abs(data.eval_cp) >= 29000);
@@ -2289,6 +2301,7 @@ function App(){
       // that call happens separately below so it can take its time (or fail
       // on quota) without freezing the UI.
       setTimeout(()=>{
+        if(session !== sessionId.current) return;
         if(data.engine_move){ playEngineMove(data.engine_move, movesList); }
         setEngineThinking(false);
       }, 700);
@@ -2296,6 +2309,7 @@ function App(){
       setCoachSource('fallback');
       fetchCoachNote(data.coaching_prompt, data.fallback_note);
     }).catch(err=>{
+      if(session !== sessionId.current) return;
       console.error('[/analyze] fetch failed - is the backend running at '+API_BASE+' ?', err);
       setLastError('Could not reach the backend at '+API_BASE+'. Is it running?');
       setEngineThinking(false);
@@ -2315,7 +2329,7 @@ function App(){
   }
 
   function attemptMove(from, to){
-    if(engineThinking || gameOver || viewingIndex !== null) return;
+    if(engineThinking || gameOver || viewingIndex !== null || game.turn() !== 'w') return;
     const piece = game.get(from);
     let promotion = undefined;
     if(piece && piece.type === 'p' && (to[1]==='8' || to[1]==='1')) promotion = 'q';
@@ -2325,13 +2339,15 @@ function App(){
     setPieces(p => applyMoveToDisplay(p, mv));
     setLastMove({from, to});
     const uci = from+to+(mv.promotion||'');
+    if (!history.length && startFen.current === new Chess().fen()) activeFocus.current = engineState?.practice_focus || null;
     const newHistory = [...history, {san: mv.san, uci}];
     setHistory(newHistory);
     // If the timer is off, we still need SOME value for time_spent_seconds,
     // but a real elapsed time would let the engine flag time-pressure
     // blunders the player never asked to be tracked for - so send a large
     // number instead, which keeps that motif from firing.
-    const timeSpent = timerEnabled ? (Date.now() - moveStartTime.current) / 1000 : 999;
+    const timeSpent = timerEnabled ? (Date.now() - moveStartTime.current) / 1000 : -1;
+    timings.current[newHistory.length - 1] = timeSpent;
     moveStartTime.current = Date.now();
     const overNow = checkGameOver(newHistory.map(h=>h.uci));
     if(!overNow){
@@ -2363,8 +2379,25 @@ function App(){
     return false;
   }
 
+  function beginSession(fen){
+    sessionId.current = crypto.randomUUID();
+    timings.current = [];
+    activeFocus.current = null;
+    playedElo.current = null;
+    startFen.current = fen;
+    ++coachRequestId.current;
+    dragInfo.current = null;
+    setEngineThinking(false);
+    setViewingIndex(null);
+    setAnalysis(null);
+    setCoachFull(''); setCoachSource(null); setCoachLoading(false);
+    setLastError(null); setGameResult(null); setGameOverReason('');
+    setEvalCp(0); setEvalMate(false);
+  }
+
   function resetGame(){
     gameRef.current = new Chess();
+    beginSession(gameRef.current.fen());
     setPieces(initialPieces());
     setSelected(null); setLegalTargets([]); setLastMove(null);
     setDragging(null);
@@ -2389,7 +2422,7 @@ function App(){
     const moves = finalMoves || (uciHistory.length? uciHistory : history.map(h=>h.uci));
     fetch(API_BASE+'/endgame', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({moves, player_id: PLAYER_ID, result})
+      body: JSON.stringify({moves, player_id: PLAYER_ID, result, opponent, played_elo: playedElo.current, start_fen: startFen.current, session_id: sessionId.current, times: timings.current, focus_game_id: activeFocus.current?.source_game_id})
     }).then(r=>r.json()).then(d=>{
       fetchEngineState();
       if(d.success === false){
@@ -2453,7 +2486,7 @@ function App(){
 
   function jumpToMove(index){
     // Rebuild position up to that move using the recorded uci history (read-only preview via a scratch game)
-    const scratch = new Chess();
+    const scratch = new Chess(startFen.current);
     for(let i=0;i<=index;i++){
       const u = history[i].uci;
       scratch.move({from:u.slice(0,2), to:u.slice(2,4), promotion:u.slice(4,5)||'q'});
@@ -2484,16 +2517,24 @@ function App(){
   useEffect(()=>{ setLiveElapsed(0); }, [history.length]);
 
   function loadFen(){
-    const ok = game.load(fenInput.trim());
+    const imported = new Chess();
+    const ok = imported.load(fenInput.trim());
     if(!ok){ alert('Invalid FEN'); return; }
+    if(imported.turn() !== 'w' && !imported.game_over()){ alert('Choose a position with White to move for practice.'); return; }
+    game.load(imported.fen());
+    beginSession(game.fen());
     setPieces(boardFromChessJs(game));
-    setHistory([]); setSelected(null); setLegalTargets([]); setLastMove(null); setGameOver(false);
+    setHistory([]); setSelected(null); setLegalTargets([]); setLastMove(null); setGameOver(game.game_over());
     moveStartTime.current = Date.now();
   }
 
   function loadPgn(){
-    const ok = game.load_pgn(pgnInput.trim());
+    const imported = new Chess();
+    const ok = imported.load_pgn(pgnInput.trim());
     if(!ok){ alert('Invalid PGN'); return; }
+    if(imported.turn() !== 'w' && !imported.game_over()){ alert('Choose a PGN ending on White’s turn for practice.'); return; }
+    game.load_pgn(pgnInput.trim());
+    beginSession(game.header().FEN || new Chess().fen());
     const verboseHist = game.history({verbose:true});
     const newHistory = verboseHist.map(m => ({san:m.san, uci: m.from+m.to+(m.promotion||'')}));
     setHistory(newHistory);
@@ -2583,6 +2624,10 @@ function App(){
               &#9200; {liveElapsed}s
             </span>
           )}
+          <label>Opponent <select value={opponent} disabled={history.length > 0 || engineThinking}
+              onChange={e=>setOpponent(e.target.value)}>
+            <option value="stockfish">Stockfish</option><option value="selfplay">Self-play RL</option>
+          </select></label>
           <button className="btn btn-ghost" onClick={resetGame}>New Game</button>
           <button className="btn btn-ghost" onClick={openProfile}>My Profile</button>
         </div>
@@ -2594,6 +2639,10 @@ function App(){
           padding:'10px 22px', fontSize:13, display:'flex', justifyContent:'space-between', alignItems:'center'
         }}>
           <span>&#9888; {lastError}</span>
+          {!gameOver && game.turn()==='b' && history.length>0 && !engineThinking &&
+            <button className="btn" onClick={()=>callAnalyze(uciHistory, timings.current[history.length-1] ?? -1)}>Retry move</button>}
+          {gameOver && gameResult!==null &&
+            <button className="btn" onClick={()=>endgame(gameResult, uciHistory)}>Retry save</button>}
           <button className="btn btn-ghost" style={{padding:'3px 10px', fontSize:12}} onClick={()=>setLastError(null)}>Dismiss</button>
         </div>
       )}
@@ -2696,6 +2745,7 @@ function App(){
 
           <div className="panel">
             <h3>Coach {coachLoading && <span className="thinking-dot"></span>}</h3>
+            {practiceFocus && !reviewGame && <div>Practice focus: <strong>{practiceFocus.motif.replace(/_/g, ' ')}</strong></div>}
             <div className="coach-note">
               {coachShown || (analysis ? (coachLoading ? 'Thinking...' : '') : "Make a move to get coaching...")}
             </div>
@@ -2892,7 +2942,7 @@ function App(){
                 })}
                 {engineState.engine_config && (
                   <div style={{fontSize:11, color:'var(--brass)', marginTop:6}}>
-                    Stockfish skill {engineState.engine_config.skill_level} &middot; ~{engineState.engine_config.uci_elo} Elo
+                    Next Stockfish game target: {engineState.engine_config.uci_elo} Elo
                   </div>
                 )}
               </React.Fragment>

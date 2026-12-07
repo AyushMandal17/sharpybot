@@ -1,5 +1,6 @@
 import torch
 import numpy as np
+import argparse
 from model import NNUE
 
 def ExportNetwork(model, path):
@@ -33,7 +34,11 @@ def ExportNetwork(model, path):
         (output_biases * 64).astype(np.int32).tofile(p)
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Export a trained NNUE checkpoint to the native engine format.")
+    parser.add_argument("checkpoint", nargs="?", default="model.pt")
+    parser.add_argument("output", nargs="?", default="model.bin")
+    args = parser.parse_args()
     model = NNUE()
-    model.load_state_dict(torch.load('/content/drive/MyDrive/model.pt', weights_only=True))
-    ExportNetwork(model, '/content/drive/MyDrive/model.bin')
-    print("Exported to model.bin")
+    model.load_state_dict(torch.load(args.checkpoint, map_location="cpu", weights_only=True))
+    ExportNetwork(model, args.output)
+    print(f"Exported to {args.output}")

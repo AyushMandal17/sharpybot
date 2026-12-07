@@ -14,7 +14,7 @@ long long perft(Board& board, int depth) {
     if (depth == 1) return moves.count;
     long long nodes = 0;
     for (int i = 0; i < moves.count; i++) {
-        makeMove(board, moves.moves[i]);
+        makeMove(board, moves.moves[i], 0, false);
         nodes += perft(board, depth - 1);
         unMakeMove(board, moves.moves[i]);
     }

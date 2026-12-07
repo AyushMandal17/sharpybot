@@ -1,17 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$RepoUrl = "https://github.com/ad1tya121/sharpybot.git"
-$RepoDir = "sharpybot"
-
-if (Test-Path "$RepoDir/.git") {
-    Write-Host "==> Updating existing checkout..."
-    git -C $RepoDir pull --ff-only
-} else {
-    Write-Host "==> Cloning sharpybot..."
-    git clone $RepoUrl $RepoDir
-}
-
-Set-Location "$RepoDir/engine"
+Set-Location (Join-Path $PSScriptRoot "engine")
 
 $BuildDir = "build"
 Write-Host "==> Configuring..."
@@ -29,9 +18,11 @@ if (Get-Command g++ -ErrorAction SilentlyContinue) {
 }
 
 cmake @CmakeArgs
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 Write-Host "==> Building..."
 cmake --build $BuildDir --config Release
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 $Bin = Get-ChildItem -Path $BuildDir -Recurse -Filter "engine.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $Bin) {

@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="https://github.com/ad1tya121/sharpybot.git"
-REPO_DIR="sharpybot"
-
-if [ -d "$REPO_DIR/.git" ]; then
-    echo "==> Updating existing checkout..."
-    git -C "$REPO_DIR" pull --ff-only
-else
-    echo "==> Cloning sharpybot..."
-    git clone "$REPO_URL" "$REPO_DIR"
-fi
-
-cd "$REPO_DIR/engine"
+cd "$(dirname "$0")/engine"
 
 BUILD_DIR="build"
 JOBS="$( (command -v nproc >/dev/null && nproc) || (command -v sysctl >/dev/null && sysctl -n hw.ncpu) || echo 4 )"

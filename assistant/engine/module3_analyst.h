@@ -3,6 +3,7 @@
 
 #include "chess_types.h"
 #include <vector>
+#include <algorithm>
 
 class GameAnalyst {
 private:
@@ -16,11 +17,13 @@ public:
     ClassifiedMove classifyMove(const RawMoveRecord& move) {
         ClassifiedMove result;
         result.raw = move;
-        result.centipawn_loss = move.eval_before_cp - move.eval_after_cp;
+        // Mate scores are sentinels. Bound the cp scale before computing loss.
+        int before = std::clamp(move.eval_before_cp, -1000, 1000);
+        int after = std::clamp(move.eval_after_cp, -1000, 1000);
+        result.centipawn_loss = std::max(0, before - after);
 
         // Quality classification - thresholds from proposal Section 5.1
-        if      (result.centipawn_loss <= 0)   result.quality = BRILLIANT;
-        else if (result.centipawn_loss <= 10)  result.quality = BEST;
+        if      (result.centipawn_loss <= 10)  result.quality = BEST;
         else if (result.centipawn_loss <= 30)  result.quality = GOOD;
         else if (result.centipawn_loss <= 90)  result.quality = INACCURACY;
         else if (result.centipawn_loss <= 200) result.quality = MISTAKE;
@@ -52,7 +55,7 @@ public:
         }
 
         // Time pressure: only counts when the move was also bad
-        if (isBad && move.time_spent_seconds < time_pressure_seconds) {
+        if (isBad && move.time_spent_seconds >= 0 && move.time_spent_seconds < time_pressure_seconds) {
             result.triggered_motifs.push_back(TIME_PRESSURE_BLUNDER);
         }
 
@@ -85,6 +88,7 @@ public:
         report.phase_acpl.assign(3, 0.0);
 
         double totalCpLoss = 0.0;
+        int total = 0;
         int blunders = 0, mistakes = 0, inaccuracies = 0, nearBest = 0;
         std::vector<int> motifCounts(NUM_MOTIFS, 0);
         std::vector<double> phaseCpSum(3, 0.0);
@@ -93,6 +97,9 @@ public:
         for (int i = 0; i < (int)moves.size(); i++) {
             ClassifiedMove cm = classifyMove(moves[i]);
 
+            report.moves.push_back(cm);
+            if (!cm.raw.is_white_to_move) continue; // The web player plays White.
+            ++total;
             double loss = (cm.centipawn_loss > 0) ? (double)cm.centipawn_loss : 0.0;
             totalCpLoss += loss;
 
@@ -109,10 +116,9 @@ public:
                 motifCounts[cm.triggered_motifs[j]]++;
             }
 
-            report.moves.push_back(cm);
         }
 
-        int total = (int)moves.size();
+
         if (total > 0) {
             report.acpl = totalCpLoss / total;
             report.accuracy_pct = (double)nearBest / (double)total;

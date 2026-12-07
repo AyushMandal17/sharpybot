@@ -7,9 +7,9 @@ Accumulator accStack[512];
 bool loadNetwork(const char* path){
     FILE* f = fopen(path, "rb");
     if(!f) return false;
-    fread(&net, sizeof(Network), 1, f);
+    bool valid = fread(&net, sizeof(Network), 1, f) == 1 && fgetc(f) == EOF;
     fclose(f);
-    return true;
+    return valid;
 }
 
 int32_t CReLU(int32_t value, int32_t min, int32_t max){

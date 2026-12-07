@@ -231,7 +231,8 @@ void handlePosition(std::istringstream& iss) {
         while (iss >> moveStr) {
             Move m;
             if (parseMove(board, moveStr, m)) {
-                makeMove(board, m);
+                makeMove(board, m, 0, false);
+                board.historyIdx = 0; // Replay never undoes an earlier game move.
             } else {
                 std::cerr << "info string illegal move: " << moveStr << std::endl;
                 break;
