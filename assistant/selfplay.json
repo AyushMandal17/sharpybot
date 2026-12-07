@@ -1,0 +1,22 @@
+{
+  "features": [
+    "capture_value",
+    "promotion_gain",
+    "check",
+    "castle",
+    "centrality",
+    "pawn_advance"
+  ],
+  "weights": [
+    2.431854240154482,
+    0.3354119259094437,
+    0.6516396671413236,
+    -0.043722350980780256,
+    -0.04974811040081862,
+    1.0719296402481906
+  ],
+  "games": 160,
+  "seed": 17,
+  "max_plies": 160,
+  "rate": 0.08
+}

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.10)
+project(SharpyCoach LANGUAGES CXX)
+add_executable(chess_bridge main.cpp)
+target_compile_features(chess_bridge PRIVATE cxx_std_17)
+set_target_properties(chess_bridge PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>")

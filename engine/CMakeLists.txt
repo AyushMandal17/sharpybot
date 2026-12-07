@@ -19,3 +19,5 @@ file(GLOB SOURCES "src/*.cpp")
 
 add_executable(engine ${SOURCES} tests/perft.cpp)
 target_include_directories(engine PRIVATE src tests)
+enable_testing()
+add_test(NAME legal_move_counts COMMAND engine --test-movegen)

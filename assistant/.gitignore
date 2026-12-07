@@ -1,4 +1,4 @@
 .env
-"engine/stockfish.exe" 
-"*.zip" 
-".env" 
+engine/stockfish.exe
+*.zip
+player_games.db*

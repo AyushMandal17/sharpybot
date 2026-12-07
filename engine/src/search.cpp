@@ -136,6 +136,7 @@ int quiescence(Board& board, int alpha, int beta, int ply){
         }
     }
     if (stopSearch.load()) return 0;
+    if (ply >= 255) return nnueEval(board, ply);
     bool inCheck = isKingInCheck(board, board.sideToMove);
     int best_value = -infinity;
 
@@ -161,12 +162,11 @@ int quiescence(Board& board, int alpha, int beta, int ply){
     for(int i = 0; i < qmoves.count; i++){
         Move move_in_qmoves = qmoves.moves[i];
 
-        if (!seeGE(board, move_in_qmoves, 0)) continue;
+        if (!inCheck && !seeGE(board, move_in_qmoves, 0)) continue;
 
         // DELTA PRUNING
-        if (!inCheck && board.gamePhase > 4) {
-            int capturedValue = SEE_VALUE[getCaptured(board, 
-                (board.sideToMove == WHITE ? BLACK : WHITE), move_in_qmoves.TargetSquare)];
+        if (!inCheck && board.gamePhase > 4 && move_in_qmoves.captured != NONE && move_in_qmoves.promoted == NONE) {
+            int capturedValue = SEE_VALUE[move_in_qmoves.captured];
             int deltaMargin = 200; // safety buffer for positional factors
             if (best_value + capturedValue + deltaMargin < alpha) continue;
         }
@@ -193,6 +193,7 @@ int alphaBeta(Board& board, int alpha, int beta, int depthleft, int ply, Move& o
     }
     if (stopSearch.load()) return 0;
 
+    if (ply >= 255) return nnueEval(board, ply);
     int originalAlpha = alpha;
     bool inCheck = isKingInCheck(board, board.sideToMove);
 
@@ -240,7 +241,7 @@ int alphaBeta(Board& board, int alpha, int beta, int depthleft, int ply, Move& o
 
     for (int i = 0; i < allMoves.count; i++) {
         Move current_move = allMoves.moves[i];
-        bool wasCapture = (getCaptured(board, (board.sideToMove == WHITE ? BLACK : WHITE), current_move.TargetSquare) != NONE);
+        bool wasCapture = current_move.captured != NONE;
 
         if (wasCapture && depthleft <= 6 && !inCheck && i > 0) {
             int seeMargin = -depthleft * 90;
@@ -262,7 +263,7 @@ int alphaBeta(Board& board, int alpha, int beta, int depthleft, int ply, Move& o
                 int R = lmrTable[std::min(depthleft, 63)][std::min(i, 63)];
                 R = std::max(1, std::min(R, depthleft - 1));
                 score = -alphaBeta(board, -alpha - 1, -alpha, depthleft - 1 - R, ply + 1, childBest);
-                if (score > alpha && score < beta)
+                if (score > alpha)
                     score = -alphaBeta(board, -beta, -alpha, depthleft - 1, ply + 1, childBest);
         } else {
             score = -alphaBeta(board, -alpha - 1, -alpha, depthleft - 1, ply + 1, childBest);

@@ -12,7 +12,7 @@
 #include <iostream>
 
 
-int main() {
+int main(int argc, char** argv) {
     initMagicTables();
     initPawnAttacks();
     initKnightAttacks();
@@ -21,6 +21,13 @@ int main() {
     initLMR();
     std::ios_base::sync_with_stdio(false);
     std::cin.tie(NULL);
+    if (argc == 2 && std::string(argv[1]) == "--test-movegen") {
+        Board board;
+        loadStartPosition(board);
+        if (perft(board, 4) != 197281) return 1;
+        loadPosition(board, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+        return perft(board, 3) == 97862 ? 0 : 1;
+    }
     uci::loop();
     // runPerftTest(nullptr, 5, 4865609);
     // runPerftTest("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - ", 6, 8031647685);
